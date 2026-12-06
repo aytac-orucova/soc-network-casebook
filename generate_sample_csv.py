@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Generate a SYNTHETIC traffic CSV (same columns as the tshark export)
-so you can test detect_flood.py before you have a real capture.
-No real network traffic is produced."""
+"""Write a synthetic traffic CSV with the same columns as the TShark export.
+
+Handy for trying detect_flood.py before you have a real capture. It only
+writes a file, no packets are sent anywhere.
+"""
 import csv
 import random
 import time
 
-ATTACKER, VICTIM = "192.168.56.10", "192.168.56.20"
+ATTACKER, VICTIM = "192.168.56.101", "192.168.56.102"
+HEADER = ["frame.number", "frame.time_epoch", "ip.src", "ip.dst",
+          "_ws.col.protocol", "frame.len", "icmp.type"]
+
 rows = []
 t0 = time.time()
 n = 1
 
-# Normal background traffic: a few hosts, low volume
+# background traffic: a few hosts, low volume
 for i in range(150):
     src = random.choice(["192.168.56.30", "192.168.56.31", VICTIM])
     dst = VICTIM if src != VICTIM else "192.168.56.30"
@@ -19,17 +24,17 @@ for i in range(150):
     rows.append([n, t0 + i * 0.4, src, dst, proto, random.randint(60, 1400), ""])
     n += 1
 
-# Synthetic ICMP flood: ~2000 echo requests in ~5 seconds
-for i in range(2000):
-    rows.append([n, t0 + 20 + i * 0.0025, ATTACKER, VICTIM, "ICMP", 98, 8])
+# ICMP flood: 5000 echo requests in about 5 seconds, each answered
+for i in range(5000):
+    ts = t0 + 20 + i * 0.001
+    rows.append([n, ts, ATTACKER, VICTIM, "ICMP", 98, 8])
     n += 1
-    rows.append([n, t0 + 20 + i * 0.0025 + 0.0001, VICTIM, ATTACKER, "ICMP", 98, 0])
+    rows.append([n, ts + 0.0001, VICTIM, ATTACKER, "ICMP", 98, 0])
     n += 1
 
 rows.sort(key=lambda r: r[1])
 with open("sample_traffic.csv", "w", newline="") as f:
-    w = csv.writer(f, quoting=csv.QUOTE_ALL)
-    w.writerow(["frame.number", "frame.time_epoch", "ip.src", "ip.dst",
-                "_ws.col.Protocol", "frame.len", "icmp.type"])
-    w.writerows(rows)
-print("Wrote sample_traffic.csv with", len(rows), "packets")
+    writer = csv.writer(f, quoting=csv.QUOTE_ALL)
+    writer.writerow(HEADER)
+    writer.writerows(rows)
+print(f"Wrote sample_traffic.csv with {len(rows)} packets")

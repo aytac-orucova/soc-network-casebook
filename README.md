@@ -1,134 +1,93 @@
-# Network Traffic Investigation Casebook (Wireshark + TShark + Python)
+# SOC Network Traffic Investigation Casebook
 
-A beginner SOC analyst project: capture network traffic in an isolated lab, investigate it in Wireshark,
-export it with TShark, and detect a ping flood automatically with Python.
+A small home lab where I generate a ping flood between two virtual machines, investigate it in Wireshark, and then write a Python script that finds the attacker automatically from the capture.
 
-> **Scope / ethics:** Run all attack traffic only between your own VMs on an isolated
-> host-only/internal network. Never send flood traffic to systems you do not own.
+I built it to practise the part of SOC work that happens at the network layer: reading packets, telling normal traffic from an attack, and turning a manual finding into a repeatable check.
 
-## 1. Lab topology
+## The lab
 
-| VM | Role | Example IP |
+| | Kali Linux | Ubuntu |
 |---|---|---|
-| Kali Linux | Attacker (sends ICMP flood) | 192.168.56.10 |
-| Ubuntu | Victim + monitoring (Wireshark/TShark) | 192.168.56.20 |
+| Role | Attacker | Victim and sensor (Wireshark) |
+| Version | Kali Rolling 2026.3 | Ubuntu 26.04.1 LTS |
+| Lab IP (host-only) | 192.168.56.101 | 192.168.56.102 |
+| Tools | ping, nmap, tshark 4.6.6 | Wireshark 4.6.4, tshark, Python 3 |
 
-- Hypervisor: VirtualBox / VMware.
-- Network: **Host-only** or **Internal Network** adapter on both VMs (no internet exposure).
-- Verify: `ping 192.168.56.20` from Kali.
+Both VMs run in VirtualBox on a Windows host. Each has two adapters: NAT for package downloads, and a host-only network that carries all the lab traffic. Nothing in the lab is exposed to the internet.
 
-## 2. Install Wireshark on Ubuntu
-
-```bash
-sudo apt update
-sudo apt install -y wireshark tshark
-# allow non-root capture (answer "Yes" in the prompt), then re-login
-sudo usermod -aG wireshark $USER
+```
+ Kali (attacker)                    Ubuntu (victim + Wireshark)
+ 192.168.56.101  ---- host-only ---> 192.168.56.102
+        ping -f flood                   capture on enp0s8
 ```
 
-## 3. Generate normal (dummy) traffic
+## What the investigation found
 
-On Ubuntu while capturing:
+I captured normal traffic first (ping, HTTP, a port scan), then ran `ping -f -c 5000` from Kali against Ubuntu.
 
-```bash
-ping -c 5 8.8.8.8            # ICMP
-nslookup example.com         # DNS
-curl http://example.com      # HTTP (cleartext, good for Follow TCP Stream)
-python3 -m http.server 8000  # then from Kali: curl http://192.168.56.20:8000
+- In Wireshark, the Endpoints window put 192.168.56.101 and 192.168.56.102 far above every other address, with more than 20,000 packets each (my capture contained two flood runs). Normal conversations in the same lab had a few dozen packets.
+- The I/O Graph showed two sharp bursts above 1,500 packets per second against a flat baseline.
+- The detection script flagged the attacker and left the victim alone, because it counts only ICMP echo requests (type 8), not the replies.
+
+```
+=== Packets per source IP (threshold > 1000) ===
+[ALERT] 192.168.56.101   packets=5000    peak/sec=666    top_dst=192.168.56.102   proto=ICMP
+
+[!] 1 suspicious IP(s) flagged - possible flood.
 ```
 
-## 4. Wireshark essentials
+The same script on the normal capture reports 5 echo requests from that IP and no alert.
 
-**Capture filter** (applied before capture, BPF syntax): `host 192.168.56.10`, `icmp`, `port 80`
+![Kali sends the flood](screenshots/18-ping-flood-kali.png)
+![I/O graph with two bursts](screenshots/21-io-graph.png)
+![Detector output](screenshots/22-detect-alert.png)
 
-**Display filters** (applied after capture):
+## Repository contents
 
-| Goal | Filter |
-|---|---|
-| Single host | `ip.addr == 192.168.56.10` |
-| Source / destination only | `ip.src == 192.168.56.10` / `ip.dst == 192.168.56.20` |
-| ICMP only | `icmp` |
-| Echo requests / replies | `icmp.type == 8` / `icmp.type == 0` |
-| TCP / UDP | `tcp` / `udp` |
-| DNS | `dns` |
-| HTTP | `http` |
-| Specific port | `tcp.port == 80` |
-| SYN packets (scan/flood hint) | `tcp.flags.syn == 1 && tcp.flags.ack == 0` |
-| TCP problems | `tcp.analysis.retransmission \|\| tcp.analysis.flags` |
-| Combine | `ip.src == 192.168.56.10 && icmp` |
-| Exclude | `!(arp \|\| dns)` |
-| Search in payload | `frame contains "password"` |
-
-**Follow a TCP stream:** right-click a TCP packet -> *Follow -> TCP Stream* (Ctrl+Alt+Shift+T),
-or filter with `tcp.stream eq 0`. Useful for reading cleartext HTTP sessions.
-
-**Useful menus:** *Statistics -> Conversations*, *Statistics -> Endpoints*,
-*Statistics -> Protocol Hierarchy*, *Statistics -> I/O Graphs* (shows the flood as a spike).
-
-## 5. Run the attack (lab only)
-
-On Kali:
-
-```bash
-sudo ping -f -c 5000 192.168.56.20     # ICMP flood (-f needs root)
+```
+detect_flood.py            pcap -> CSV (TShark) -> per-IP counts -> ALERT
+generate_sample_csv.py     synthetic CSV to try the script without a capture
+docs/
+  01-lab-setup.md          VM setup, networking, installing Wireshark
+  02-wireshark-basics.md   normal traffic, filters, TCP streams, statistics
+  03-ping-flood-case.md    the case report: evidence, detection, recommendations
+  04-troubleshooting.md    problems I hit and how I fixed them
+screenshots/               evidence, numbered in the order I took it
 ```
 
-Capture on Ubuntu at the same time:
+## Using the script
+
+Python 3 and TShark are the only requirements, there are no pip packages.
 
 ```bash
-sudo tshark -i eth0 -w capture.pcapng -a duration:60
-```
+# from a capture
+python3 detect_flood.py --pcap flood.pcapng --icmp-type 8 --threshold 1000
 
-What to look for in Wireshark: thousands of `icmp.type == 8` from one source in seconds,
-a huge spike in I/O Graph, one top talker in *Statistics -> Endpoints*.
+# from a CSV you already exported
+python3 detect_flood.py --csv traffic.csv --icmp-type 8 --threshold 1000 --rate-threshold 500
 
-## 6. Python automation
-
-Files:
-- `detect_flood.py` - converts pcap to CSV via TShark, counts packets per source IP, flags IPs above a threshold.
-- `generate_sample_csv.py` - makes a synthetic CSV to test the script without a real capture.
-
-```bash
-# Real capture
-python3 detect_flood.py --pcap capture.pcapng --threshold 500 --report-out findings.md
-
-# Test with sample data
+# try it without any capture
 python3 generate_sample_csv.py
-python3 detect_flood.py --csv sample_traffic.csv --threshold 500 --rate-threshold 200
+python3 detect_flood.py --csv sample_traffic.csv --icmp-type 8 --threshold 1000
 ```
 
-The TShark export used by the script:
-
-```bash
-tshark -r capture.pcapng -T fields -E header=y -E separator=, -E quote=d \
-  -e frame.number -e frame.time_epoch -e ip.src -e ip.dst -e _ws.col.Protocol -e frame.len -e icmp.type > traffic.csv
-```
-
-## 7. Investigation report (fill in after your real run)
-
-| Field | Value |
+| Option | Meaning |
 |---|---|
-| Date / analyst | |
-| Capture file | capture.pcapng |
-| Time window | |
-| Attacker IP | |
-| Victim IP | |
-| Protocol | ICMP (echo request, type 8) |
-| Total packets from attacker | |
-| Peak packets/second | |
-| Detection method | Wireshark Endpoints + `detect_flood.py` threshold |
-| Evidence (screenshots) | `screenshots/` |
-| Conclusion | |
-| Recommendations | Rate-limit ICMP (iptables/firewall), alert on pps threshold, block source IP, IDS rule |
+| `--threshold N` | flag an IP with more than N packets in total |
+| `--rate-threshold N` | also flag an IP above N packets in any single second |
+| `--protocol P` | count only one protocol, for example ICMP or TCP |
+| `--icmp-type 8` | count only echo requests, so the victim's replies are ignored |
+| `--report-out FILE` | write the flagged IPs to a Markdown file |
 
-Example mitigation on the victim:
+The exit code is 1 when something is flagged, so it can be used from other scripts.
 
-```bash
-sudo iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit 10/s -j ACCEPT
-sudo iptables -A INPUT -p icmp --icmp-type echo-request -j DROP
-```
+## What I would add next
 
-## 8. Possible improvements
-- Time-window detection (X packets in Y seconds), alert via email/Slack.
-- Detect SYN floods and port scans too.
-- Plot with matplotlib, or push findings to a SIEM.
+- Detect a SYN flood and port scans the same way (`tcp.flags.syn == 1 && tcp.flags.ack == 0`).
+- Count packets in a sliding time window instead of only per second.
+- Send alerts by email or to a chat webhook.
+- Apply the ICMP rate limit from the case report on the victim and repeat the attack to confirm it works.
+
+## Safety
+
+The flood is only ever sent between my own VMs on an isolated host-only network. Do not point it at systems you do not own.
